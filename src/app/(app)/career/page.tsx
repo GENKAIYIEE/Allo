@@ -3,16 +3,24 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { createClient } from "../../../../lib/supabase/client";
 import { DeleteConfirmationDialog } from "../../../components/DeleteConfirmationDialog";
 import { EditCareerProfileDialog, CareerProfile } from "../../../components/EditCareerProfileDialog";
 import { TransferHistoryLogsModal } from "../../../components/TransferHistoryLogsModal";
+import {
+  generateProfileId,
+  readLocalProfiles,
+  saveCareerSyncState,
+  syncUserWorkspaceAndPrefs,
+} from "../../../lib/workspaceSync";
 
 export default function CareerPage() {
   const [profiles, setProfiles] = useState<CareerProfile[]>([]);
   const [activeProfile, setActiveProfile] = useState<CareerProfile | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
   const [newRole, setNewRole] = useState("");
   const [newCompany, setNewCompany] = useState("");
-  
+
   // UI States
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -23,19 +31,14 @@ export default function CareerPage() {
   const [isLoaded, setIsLoaded] = useState(false);
 
   const router = useRouter();
-
-  // Helper to safely generate unique IDs
-  const generateId = () => {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return `profile_${crypto.randomUUID()}`;
-    }
-    return `profile_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  };
+  const supabase = createClient();
 
   // Safe localStorage helper
   const saveProfilesToStorage = (updated: CareerProfile[]) => {
     try {
       localStorage.setItem("saved_career_profiles_v1", JSON.stringify(updated));
+      localStorage.setItem("saved_companies_v1", JSON.stringify(Array.from(new Set(updated.map((p) => p.company)))));
+      localStorage.setItem("saved_income_sources_v1", JSON.stringify(Array.from(new Set(updated.map((p) => p.role)))));
     } catch (err) {
       console.error("Failed to save profiles to localStorage:", err);
     }
@@ -53,70 +56,80 @@ export default function CareerPage() {
     }
   };
 
-  useEffect(() => {
-    try {
-      // 1. Load profiles
-      let loadedProfiles: CareerProfile[] = [];
-      const savedProfilesRaw = localStorage.getItem("saved_career_profiles_v1");
+  const persistCareerChanges = async (
+    nextProfiles: CareerProfile[],
+    nextActive: CareerProfile | null
+  ) => {
+    saveProfilesToStorage(nextProfiles);
+    saveActiveProfileToStorage(nextActive);
 
-      if (savedProfilesRaw) {
-        try {
-          const parsed = JSON.parse(savedProfilesRaw);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            loadedProfiles = parsed;
-          }
-        } catch (e) {
-          console.error("Error parsing saved_career_profiles_v1:", e);
-        }
+    if (userId && (typeof navigator === "undefined" || navigator.onLine)) {
+      const { error } = await saveCareerSyncState(
+        supabase,
+        userId,
+        nextProfiles,
+        nextActive?.id ?? null
+      );
+      if (error) {
+        showToast("Saved locally, but could not sync to cloud. Please check your connection.", true);
       }
-
-      // If no valid profiles found, migrate or create sensible default
-      if (loadedProfiles.length === 0) {
-        const companies = JSON.parse(localStorage.getItem("saved_companies_v1") || '["Personal"]');
-        const roles = JSON.parse(localStorage.getItem("saved_income_sources_v1") || '["Primary Role"]');
-
-        const maxLength = Math.max(companies.length, roles.length, 1);
-        for (let i = 0; i < maxLength; i++) {
-          loadedProfiles.push({
-            id: generateId(),
-            company: companies[i] || "Personal",
-            role: roles[i] || "Primary Role",
-          });
-        }
-        saveProfilesToStorage(loadedProfiles);
-      }
-
-      setProfiles(loadedProfiles);
-
-      // 2. Load active profile & validate against loaded profiles
-      let currentActive: CareerProfile | null = null;
-      const activeRaw = localStorage.getItem("active_career_profile_v1");
-
-      if (activeRaw) {
-        try {
-          const parsedActive = JSON.parse(activeRaw);
-          // Check if active profile still exists in loaded profiles
-          const found = loadedProfiles.find((p) => p.id === parsedActive.id);
-          if (found) {
-            currentActive = found;
-          }
-        } catch (e) {
-          console.error("Error parsing active_career_profile_v1:", e);
-        }
-      }
-
-      // If no active profile or orphaned, default to first profile
-      if (!currentActive && loadedProfiles.length > 0) {
-        currentActive = loadedProfiles[0];
-        saveActiveProfileToStorage(currentActive);
-      }
-
-      setActiveProfile(currentActive);
-    } catch (err) {
-      console.error("Error during career profiles initialization:", err);
-    } finally {
-      setIsLoaded(true);
     }
+  };
+
+  useEffect(() => {
+    let isMounted = true;
+
+    async function initCareerProfiles() {
+      try {
+        // Hydrate immediately from local cache for offline responsiveness
+        const local = readLocalProfiles();
+        if (local.profiles.length > 0 && isMounted) {
+          setProfiles(local.profiles);
+          setActiveProfile(local.activeProfile ?? local.profiles[0]);
+        }
+
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+
+        if (!user) {
+          if (local.profiles.length === 0 && isMounted) {
+            const fallback: CareerProfile = {
+              id: generateProfileId(),
+              company: "Personal",
+              role: "Primary Role",
+            };
+            setProfiles([fallback]);
+            setActiveProfile(fallback);
+            saveProfilesToStorage([fallback]);
+            saveActiveProfileToStorage(fallback);
+          }
+          return;
+        }
+
+        if (isMounted) {
+          setUserId(user.id);
+        }
+
+        const synced = await syncUserWorkspaceAndPrefs(supabase, user.id);
+        if (isMounted) {
+          setProfiles(synced.profiles);
+          setActiveProfile(synced.activeProfile);
+        }
+      } catch (err) {
+        console.error("Error during career profiles initialization:", err);
+      } finally {
+        if (isMounted) {
+          setIsLoaded(true);
+        }
+      }
+    }
+
+    initCareerProfiles();
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   // Quick Notification Toast Helper
@@ -131,14 +144,14 @@ export default function CareerPage() {
   };
 
   // Switch Active Profile
-  const handleSelectProfile = (profile: CareerProfile) => {
+  const handleSelectProfile = async (profile: CareerProfile) => {
     setActiveProfile(profile);
-    saveActiveProfileToStorage(profile);
     showToast(`Switched active workspace to "${profile.company}"!`);
+    await persistCareerChanges(profiles, profile);
   };
 
   // Add New Profile
-  const handleAddProfile = (e: React.FormEvent) => {
+  const handleAddProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanCompany = newCompany.trim();
     const cleanRole = newRole.trim();
@@ -161,41 +174,33 @@ export default function CareerPage() {
     }
 
     const newProfile: CareerProfile = {
-      id: generateId(),
+      id: generateProfileId(),
       company: cleanCompany,
       role: cleanRole,
     };
 
     const updated = [...profiles, newProfile];
+    const nextActive = activeProfile ?? newProfile;
     setProfiles(updated);
-    saveProfilesToStorage(updated);
-
-    // If there was no active profile, make this one active
-    if (!activeProfile) {
-      setActiveProfile(newProfile);
-      saveActiveProfileToStorage(newProfile);
-    }
+    setActiveProfile(nextActive);
 
     setNewCompany("");
     setNewRole("");
     showToast(`Added "${cleanCompany}" to your career profiles!`);
+    await persistCareerChanges(updated, nextActive);
   };
 
   // Save Edited Profile
-  const handleSaveEdit = (updatedProfile: CareerProfile) => {
+  const handleSaveEdit = async (updatedProfile: CareerProfile) => {
     const updatedList = profiles.map((p) =>
       p.id === updatedProfile.id ? updatedProfile : p
     );
+    const nextActive = activeProfile?.id === updatedProfile.id ? updatedProfile : activeProfile;
     setProfiles(updatedList);
-    saveProfilesToStorage(updatedList);
-
-    // If edited profile was active, update active storage and state
-    if (activeProfile?.id === updatedProfile.id) {
-      setActiveProfile(updatedProfile);
-      saveActiveProfileToStorage(updatedProfile);
-    }
+    setActiveProfile(nextActive);
 
     showToast(`Updated "${updatedProfile.company}" successfully!`);
+    await persistCareerChanges(updatedList, nextActive);
   };
 
   // Confirm and Execute Profile Deletion
@@ -213,14 +218,14 @@ export default function CareerPage() {
     try {
       const idToRemove = profileToDelete.id;
       const updated = profiles.filter((p) => p.id !== idToRemove);
-      setProfiles(updated);
-      saveProfilesToStorage(updated);
+      const wasActive = activeProfile?.id === idToRemove;
+      const nextActive = wasActive ? (updated[0] || null) : activeProfile;
 
-      // Handle active profile cleanup if deleted
-      if (activeProfile?.id === idToRemove) {
-        const nextActive = updated[0] || null;
-        setActiveProfile(nextActive);
-        saveActiveProfileToStorage(nextActive);
+      setProfiles(updated);
+      setActiveProfile(nextActive);
+      await persistCareerChanges(updated, nextActive);
+
+      if (wasActive) {
         showToast(
           `Removed "${profileToDelete.company}". Switched active profile to "${nextActive?.company}".`
         );
@@ -292,21 +297,19 @@ export default function CareerPage() {
                 return (
                   <div
                     key={profile.id}
-                    className={`rounded-xl border p-4 transition-colors flex flex-col gap-3 ${
-                      isActive
+                    className={`rounded-xl border p-4 transition-colors flex flex-col gap-3 ${isActive
                         ? "border-primary bg-primary/[0.02]"
                         : "border-slate-200 bg-white hover:border-slate-300"
-                    }`}
+                      }`}
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-3 min-w-0">
                         {/* Company Avatar / Initial */}
                         <div
-                          className={`size-9 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold border ${
-                            isActive
+                          className={`size-9 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold border ${isActive
                               ? "bg-primary/10 text-primary border-primary/20"
                               : "bg-slate-100 text-slate-700 border-slate-200"
-                          }`}
+                            }`}
                         >
                           {profile.company.charAt(0).toUpperCase()}
                         </div>
@@ -475,9 +478,9 @@ export default function CareerPage() {
         itemSummary={
           profileToDelete
             ? {
-                cutoffType: profileToDelete.company,
-                date: profileToDelete.role,
-              }
+              cutoffType: profileToDelete.company,
+              date: profileToDelete.role,
+            }
             : undefined
         }
         isDeleting={isDeleting}

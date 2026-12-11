@@ -6,65 +6,24 @@ import { useRouter } from "next/navigation";
 import { User } from "@supabase/supabase-js";
 import { createClient } from "../../../../lib/supabase/client";
 import { Skeleton } from "../../../components/Skeleton";
+import {
+  AllocationItem as Allocation,
+  DEFAULT_ALLOCATIONS,
+  DEFAULT_SMART_BRACKETS,
+  SmartBracket,
+  clearAlloLocalStorage,
+  readLocalPreferences,
+  savePreferencesSyncState,
+  syncUserWorkspaceAndPrefs,
+} from "../../../lib/workspaceSync";
 
 export default function SettingsPage() {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Budget formula states
-  type Allocation = {
-    id: string;
-    name: string;
-    icon: string;
-    pct: number;
-    color: string;
-  };
-
-  type SmartBracket = {
-    id: string;
-    name: string;
-    threshold: number;
-    allocations: Allocation[];
-  };
-
-  const defaultAllocations: Allocation[] = [
-    { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: 40, color: "blue" },
-    { id: "family", name: "Family Support", icon: "group", pct: 35, color: "orange" }
-  ];
-
-  const defaultSmartBrackets: SmartBracket[] = [
-    {
-      id: "low",
-      name: "Below ₱15,000",
-      threshold: 15000,
-      allocations: [
-        { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: 70, color: "blue" },
-        { id: "family", name: "Family Support", icon: "group", pct: 20, color: "orange" }
-      ]
-    },
-    {
-      id: "mid",
-      name: "₱15,000 - ₱30,000",
-      threshold: 30000,
-      allocations: [
-        { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: 50, color: "blue" },
-        { id: "family", name: "Family Support", icon: "group", pct: 30, color: "orange" }
-      ]
-    },
-    {
-      id: "high",
-      name: "Above ₱30,000",
-      threshold: Infinity,
-      allocations: [
-        { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: 40, color: "blue" },
-        { id: "family", name: "Family Support", icon: "group", pct: 35, color: "orange" }
-      ]
-    }
-  ];
-
-  const [allocations, setAllocations] = useState<Allocation[]>(defaultAllocations);
+  const [allocations, setAllocations] = useState<Allocation[]>(DEFAULT_ALLOCATIONS);
   const [isSmartMode, setIsSmartMode] = useState(false);
-  const [smartBrackets, setSmartBrackets] = useState<SmartBracket[]>(defaultSmartBrackets);
+  const [smartBrackets, setSmartBrackets] = useState<SmartBracket[]>(DEFAULT_SMART_BRACKETS);
   const [expandedBracket, setExpandedBracket] = useState<string | null>("low");
 
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -95,55 +54,52 @@ export default function SettingsPage() {
   const router = useRouter();
 
   useEffect(() => {
-    const fetchUser = async () => {
+    const fetchUserAndSync = async () => {
+      await Promise.resolve();
+      // Load local cache first for offline responsiveness
+      const localPrefs = readLocalPreferences();
+      setSalaryCycle(localPrefs.salaryCycle);
+      setAllocations(localPrefs.allocations);
+      setIsSmartMode(localPrefs.isSmartMode);
+      setSmartBrackets(localPrefs.smartBrackets);
+
       const { data: { user } } = await supabase.auth.getUser();
       setUser(user);
+      if (user) {
+        const synced = await syncUserWorkspaceAndPrefs(supabase, user.id);
+        setSalaryCycle(synced.preferences.salaryCycle);
+        setAllocations(synced.preferences.allocations);
+        setIsSmartMode(synced.preferences.isSmartMode);
+        setSmartBrackets(synced.preferences.smartBrackets);
+      }
       setLoading(false);
     };
-    fetchUser();
+    fetchUserAndSync();
+  }, [supabase]);
 
-    // Load saved preferences
-    const savedCycle = localStorage.getItem("salary_cycle_v1");
-    if (savedCycle === "monthly" || savedCycle === "bi-monthly") {
-      setSalaryCycle(savedCycle);
-    }
+  const handleSaveCycle = async (cycle: "bi-monthly" | "monthly") => {
+    setSalaryCycle(cycle);
+    setIsSavingCycle(true);
+    localStorage.setItem("salary_cycle_v1", cycle);
 
-    const savedAllocations = localStorage.getItem("custom_allocations_v1");
-    if (savedAllocations) {
-      setAllocations(JSON.parse(savedAllocations));
-    } else {
-      const savedDaily = localStorage.getItem("budget_daily_pct_v2");
-      const savedFamily = localStorage.getItem("budget_family_pct_v2");
-      if (savedDaily || savedFamily) {
-        setAllocations([
-          { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: savedDaily ? parseInt(savedDaily, 10) : 40, color: "blue" },
-          { id: "family", name: "Family Support", icon: "group", pct: savedFamily ? parseInt(savedFamily, 10) : 35, color: "orange" }
-        ]);
+    if (user && (typeof navigator === "undefined" || navigator.onLine)) {
+      const { error } = await savePreferencesSyncState(supabase, user.id, {
+        salaryCycle: cycle,
+        isSmartMode,
+        allocations,
+        smartBrackets,
+      });
+      if (error) {
+        alert("Saved on this device, but could not sync to cloud. Please check your connection.");
       }
     }
 
-    const savedSmartMode = localStorage.getItem("is_smart_mode_v1");
-    if (savedSmartMode === "true") {
-      setIsSmartMode(true);
-    }
-    const savedSmartBrackets = localStorage.getItem("smart_allocation_config_v1");
-    if (savedSmartBrackets) {
-      setSmartBrackets(JSON.parse(savedSmartBrackets));
-    }
-  }, [supabase.auth]);
-
-  const handleSaveCycle = (cycle: "bi-monthly" | "monthly") => {
-    setSalaryCycle(cycle);
-    setIsSavingCycle(true);
-    setTimeout(() => {
-      localStorage.setItem("salary_cycle_v1", cycle);
-      setIsSavingCycle(false);
-      setSaveCycleSuccess(true);
-      setTimeout(() => setSaveCycleSuccess(false), 2000);
-    }, 400);
+    setIsSavingCycle(false);
+    setSaveCycleSuccess(true);
+    setTimeout(() => setSaveCycleSuccess(false), 2000);
   };
 
-  const handleSaveFormula = () => {
+  const handleSaveFormula = async () => {
     if (isSmartMode) {
       for (const bracket of smartBrackets) {
         const total = bracket.allocations.reduce((sum, a) => sum + a.pct, 0);
@@ -161,17 +117,25 @@ export default function SettingsPage() {
     }
 
     setIsSaving(true);
-    setTimeout(() => {
-      localStorage.setItem("is_smart_mode_v1", isSmartMode ? "true" : "false");
-      if (isSmartMode) {
-        localStorage.setItem("smart_allocation_config_v1", JSON.stringify(smartBrackets));
-      } else {
-        localStorage.setItem("custom_allocations_v1", JSON.stringify(allocations));
+    localStorage.setItem("is_smart_mode_v1", isSmartMode ? "true" : "false");
+    localStorage.setItem("smart_allocation_config_v1", JSON.stringify(smartBrackets));
+    localStorage.setItem("custom_allocations_v1", JSON.stringify(allocations));
+
+    if (user && (typeof navigator === "undefined" || navigator.onLine)) {
+      const { error } = await savePreferencesSyncState(supabase, user.id, {
+        salaryCycle,
+        isSmartMode,
+        allocations,
+        smartBrackets,
+      });
+      if (error) {
+        alert("Saved on this device, but could not sync to cloud. Please check your connection.");
       }
-      setIsSaving(false);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 3000);
-    }, 600);
+    }
+
+    setIsSaving(false);
+    setSaveSuccess(true);
+    setTimeout(() => setSaveSuccess(false), 3000);
   };
 
   const handleAutoBalance = (currentAllocs: Allocation[]) => {
@@ -209,6 +173,7 @@ export default function SettingsPage() {
   };
 
   const confirmLogout = async () => {
+    clearAlloLocalStorage();
     document.cookie = "app_unlocked=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
     await supabase.auth.signOut();
     router.push("/login");
@@ -240,21 +205,7 @@ export default function SettingsPage() {
       }
 
       // Clear local Allo preferences and caches on device
-      const alloLocalStorageKeys = [
-        "salary_cycle_v1",
-        "custom_allocations_v1",
-        "budget_daily_pct_v2",
-        "budget_family_pct_v2",
-        "is_smart_mode_v1",
-        "smart_allocation_config_v1",
-        "saved_income_sources_v1",
-        "saved_companies_v1",
-        "active_career_profile_v1",
-        "saved_career_profiles_v1",
-        "cached_logged_cutoffs_v1",
-        "offline_sync_queue",
-      ];
-      alloLocalStorageKeys.forEach((key) => localStorage.removeItem(key));
+      clearAlloLocalStorage();
       document.cookie = "app_unlocked=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
 
       router.push("/login");
