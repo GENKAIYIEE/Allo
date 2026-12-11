@@ -6,6 +6,11 @@ import { usePathname } from "next/navigation";
 export default function BottomNav() {
   const pathname = usePathname();
 
+  // Hide bottom navigation on Settings sub-pages so they match standalone detail screens
+  if (pathname.startsWith("/settings/")) {
+    return null;
+  }
+
   const isDashboard = pathname === "/dashboard";
   const isHistory = pathname === "/history";
   const isCareer = pathname === "/career";
