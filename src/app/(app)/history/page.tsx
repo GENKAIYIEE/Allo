@@ -1,23 +1,12 @@
 import { createClient } from "../../../../lib/supabase/server";
 import Link from "next/link";
+import HistoryList from "./HistoryList";
+import {
+  buildHistoryWorkspaceTabs,
+  normalizeCareerProfiles,
+} from "../../../lib/workspaceSync";
 
 export const dynamic = 'force-dynamic';
-
-interface PaydayLog {
-  id: string;
-  created_at: string;
-  cutoff_type: string;
-  income: number;
-  daily_expenses: number;
-  family_support: number;
-  ipon_goal: number;
-  custom_allocations?: Record<string, number>;
-  company_name?: string;
-  income_source?: string;
-  user_id: string;
-}
-
-import HistoryList from "./HistoryList";
 
 export default async function HistoryPage() {
   const supabase = await createClient();
@@ -36,21 +25,51 @@ export default async function HistoryPage() {
     );
   }
 
-  // Fetch all logs needed for totals (including company and role for filtering)
-  const { data: allLogsForTotals, error: totalsError } = await supabase
-    .from("payday_logs")
-    .select("income, ipon_goal, company_name, income_source");
+  // Fetch all logs needed for totals + workspace discovery, and the user's synced workspaces in parallel
+  const [{ data: allLogsForTotals, error: totalsError }, { data: profileRow, error: profileError }] =
+    await Promise.all([
+      supabase
+        .from("payday_logs")
+        .select("income, ipon_goal, company_name, income_source")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("profiles")
+        .select("career_profiles, active_career_profile_id")
+        .eq("id", user.id)
+        .maybeSingle(),
+    ]);
 
   if (totalsError) {
     console.error("Error fetching totals:", totalsError);
   }
+  if (profileError) {
+    console.error("Error fetching profile workspaces:", profileError);
+  }
 
-  // Fetch only the first 10 logs for the initial render
-  const { data: logs, error } = await supabase
+  const savedProfiles = normalizeCareerProfiles(profileRow?.career_profiles);
+  const initialProfiles = buildHistoryWorkspaceTabs(savedProfiles, allLogsForTotals || []);
+
+  const matchedActive =
+    typeof profileRow?.active_career_profile_id === "string"
+      ? initialProfiles.find((p) => p.id === profileRow.active_career_profile_id)
+      : undefined;
+  const initialActiveProfile = matchedActive ?? initialProfiles[0] ?? null;
+  const initialActiveWorkspaceId = initialActiveProfile?.id ?? "ALL";
+
+  // Fetch the first 10 logs matching the initial active workspace so SSR matches the active tab immediately
+  let logsQuery = supabase
     .from("payday_logs")
     .select("*")
     .order("created_at", { ascending: false })
     .limit(10);
+
+  if (initialActiveProfile) {
+    logsQuery = logsQuery
+      .eq("company_name", initialActiveProfile.company)
+      .eq("income_source", initialActiveProfile.role);
+  }
+
+  const { data: logs, error } = await logsQuery;
 
   if (error) {
     console.error("Error fetching logs:", error);
@@ -65,7 +84,7 @@ export default async function HistoryPage() {
     );
   }
 
-  if (!logs || logs.length === 0) {
+  if (!allLogsForTotals || allLogsForTotals.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen p-8 text-center bg-background text-on-background">
         <span className="material-symbols-outlined text-6xl text-primary mb-4" style={{ fontVariationSettings: "'FILL' 0" }}>history</span>
@@ -87,7 +106,12 @@ export default async function HistoryPage() {
       </header>
 
       <main className="max-w-md mx-auto px-container-padding pt-section-margin">
-        <HistoryList initialLogs={logs} allLogsForTotals={allLogsForTotals || []} />
+        <HistoryList
+          initialLogs={logs || []}
+          allLogsForTotals={allLogsForTotals || []}
+          initialProfiles={initialProfiles}
+          initialActiveWorkspaceId={initialActiveWorkspaceId}
+        />
       </main>
     </div>
   );

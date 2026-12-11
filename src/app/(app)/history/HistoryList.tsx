@@ -4,6 +4,10 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { createClient } from "../../../../lib/supabase/client";
 import { formatInTimeZone } from "date-fns-tz";
+import {
+  buildHistoryWorkspaceTabs,
+  syncUserWorkspaceAndPrefs,
+} from "../../../lib/workspaceSync";
 
 interface PaydayLog {
   id: string;
@@ -29,86 +33,144 @@ interface CareerProfile {
 interface HistoryListProps {
   initialLogs: PaydayLog[];
   allLogsForTotals: Partial<PaydayLog>[];
+  initialProfiles: CareerProfile[];
+  initialActiveWorkspaceId: string;
 }
 
-export default function HistoryList({ initialLogs, allLogsForTotals }: HistoryListProps) {
+function getPendingOfflineLogs(
+  workspaceId: string,
+  availableProfiles: CareerProfile[]
+): PaydayLog[] {
+  try {
+    const queueRaw = localStorage.getItem("offline_sync_queue");
+    if (!queueRaw) return [];
+    const queue = JSON.parse(queueRaw);
+    if (!Array.isArray(queue)) return [];
+
+    const activeProfile =
+      workspaceId !== "ALL" ? availableProfiles.find((x) => x.id === workspaceId) : null;
+
+    return queue
+      .filter((item: PaydayLog) => {
+        if (!activeProfile) return true;
+        return (
+          (item.company_name || "Personal") === activeProfile.company &&
+          (item.income_source || "Primary Role") === activeProfile.role
+        );
+      })
+      .sort(
+        (a: PaydayLog, b: PaydayLog) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+  } catch (e) {
+    console.error("Failed to load offline queue:", e);
+    return [];
+  }
+}
+
+export default function HistoryList({
+  initialLogs,
+  allLogsForTotals,
+  initialProfiles,
+  initialActiveWorkspaceId,
+}: HistoryListProps) {
   const [logs, setLogs] = useState<PaydayLog[]>(initialLogs);
-  const [profiles, setProfiles] = useState<CareerProfile[]>([]);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("ALL");
+  const [profiles, setProfiles] = useState<CareerProfile[]>(initialProfiles);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(initialActiveWorkspaceId);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(initialLogs.length >= 10);
   const supabase = createClient();
   const observerTarget = useRef<HTMLDivElement>(null);
-  const initialFetchDone = useRef(false);
+  const initialFetchDone = useRef(true);
+
+  const mergeOfflineIntoLogs = useCallback(
+    (serverLogs: PaydayLog[], workspaceId: string, availableProfiles: CareerProfile[]) => {
+      const offline = getPendingOfflineLogs(workspaceId, availableProfiles);
+      if (offline.length === 0) return serverLogs;
+      const existingIds = new Set(serverLogs.map((l) => l.id));
+      const newOffline = offline.filter((q) => !existingIds.has(q.id));
+      return [...newOffline, ...serverLogs];
+    },
+    []
+  );
+
+  const fetchInitialFilteredLogs = useCallback(
+    async (workspaceId: string, availableProfiles: CareerProfile[]) => {
+      setLoadingMore(true);
+      try {
+        let query = supabase
+          .from("payday_logs")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(10);
+
+        if (workspaceId !== "ALL") {
+          const p = availableProfiles.find((x) => x.id === workspaceId);
+          if (p) {
+            query = query.eq("company_name", p.company).eq("income_source", p.role);
+          }
+        }
+
+        const { data, error } = await query;
+        if (error) {
+          console.error("Error fetching filtered logs:", error);
+        }
+
+        const fetched = data || [];
+        setLogs(mergeOfflineIntoLogs(fetched, workspaceId, availableProfiles));
+        setHasMore(fetched.length >= 10);
+      } finally {
+        setLoadingMore(false);
+        initialFetchDone.current = true;
+      }
+    },
+    [mergeOfflineIntoLogs, supabase]
+  );
 
   useEffect(() => {
-    // Load profiles
-    const savedProfilesLocal = localStorage.getItem("saved_career_profiles_v1");
-    let loadedProfiles: CareerProfile[] = [];
-    if (savedProfilesLocal) {
-      loadedProfiles = JSON.parse(savedProfilesLocal);
-      setProfiles(loadedProfiles);
-    }
+    let isMounted = true;
 
-    // Load active workspace
-    const activeProfileRaw = localStorage.getItem("active_career_profile_v1");
-    if (activeProfileRaw) {
-      const p = JSON.parse(activeProfileRaw);
-      setActiveWorkspaceId(p.id);
-      fetchInitialFilteredLogs(p.id, loadedProfiles);
-    } else {
-      initialFetchDone.current = true;
-    }
+    // Sync profile cache in background (persists auto-discovered workspaces on first load)
+    async function syncProfileTabs() {
+      try {
+        await Promise.resolve();
+        if (!isMounted) return;
+        setLogs((prev) => mergeOfflineIntoLogs(prev, initialActiveWorkspaceId, initialProfiles));
 
-    // Merge offline pending logs on initial load
-    try {
-      const queueRaw = localStorage.getItem("offline_sync_queue");
-      if (queueRaw) {
-        const queue = JSON.parse(queueRaw);
-        if (Array.isArray(queue) && queue.length > 0) {
-          setLogs(prev => {
-            const existingIds = new Set(prev.map(l => l.id));
-            const newOffline = queue.filter(q => !existingIds.has(q.id));
-            newOffline.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-            return [...newOffline, ...prev];
-          });
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (!user || !isMounted) return;
+
+        const synced = await syncUserWorkspaceAndPrefs(supabase, user.id);
+        if (!isMounted) return;
+
+        const mergedTabs = buildHistoryWorkspaceTabs(synced.profiles, allLogsForTotals);
+        setProfiles(mergedTabs);
+
+        // If the synced active profile differs from what SSR saw (e.g., first-time backfill), align
+        if (synced.activeProfile) {
+          const matchingTab = mergedTabs.find(
+            (t) =>
+              t.id === synced.activeProfile?.id ||
+              (t.company === synced.activeProfile?.company && t.role === synced.activeProfile?.role)
+          );
+          if (matchingTab && matchingTab.id !== initialActiveWorkspaceId) {
+            setActiveWorkspaceId(matchingTab.id);
+            fetchInitialFilteredLogs(matchingTab.id, mergedTabs);
+          }
         }
+      } catch (err) {
+        console.error("Failed to sync history workspaces:", err);
       }
-    } catch (e) {
-      console.error("Failed to load offline queue:", e);
-    }
-  }, []);
-
-  const fetchInitialFilteredLogs = async (workspaceId: string, availableProfiles: CareerProfile[]) => {
-    if (workspaceId === "ALL") {
-      setLogs(initialLogs);
-      setHasMore(initialLogs.length >= 10);
-      initialFetchDone.current = true;
-      return;
     }
 
-    const p = availableProfiles.find(x => x.id === workspaceId);
-    if (!p) {
-      initialFetchDone.current = true;
-      return;
-    }
+    syncProfileTabs();
 
-    setLoadingMore(true);
-    const { data, error } = await supabase
-      .from("payday_logs")
-      .select("*")
-      .eq("company_name", p.company)
-      .eq("income_source", p.role)
-      .order("created_at", { ascending: false })
-      .limit(10);
-
-    if (data) {
-      setLogs(data);
-      setHasMore(data.length >= 10);
-    }
-    setLoadingMore(false);
-    initialFetchDone.current = true;
-  };
+    return () => {
+      isMounted = false;
+    };
+  }, [allLogsForTotals, fetchInitialFilteredLogs, initialActiveWorkspaceId, initialProfiles, mergeOfflineIntoLogs, supabase]);
 
   const fetchMoreLogs = useCallback(async () => {
     if (loadingMore || !hasMore || !initialFetchDone.current) return;

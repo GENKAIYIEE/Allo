@@ -8,6 +8,13 @@ import { Skeleton } from "../../../components/Skeleton";
 import { ReviewAllocationDialog } from "../../../components/ReviewAllocationDialog";
 import { formatInTimeZone } from "date-fns-tz";
 import { FINANCIAL_TIPS } from "../../../lib/constants/tips";
+import {
+  AllocationItem,
+  SmartBracket,
+  readLocalPreferences,
+  readLocalProfiles,
+  syncUserWorkspaceAndPrefs,
+} from "../../../lib/workspaceSync";
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -20,22 +27,8 @@ export default function DashboardPage() {
   const [hasMultipleWorkspaces, setHasMultipleWorkspaces] = useState<boolean>(false);
   const [savedSources, setSavedSources] = useState<string[]>(["Primary Role"]);
   const [savedCompanies, setSavedCompanies] = useState<string[]>(["Personal"]);
-  type Allocation = {
-    id: string;
-    name: string;
-    icon: string;
-    pct: number;
-    color: string;
-  };
-  const [allocations, setAllocations] = useState<Allocation[]>([]);
+  const [allocations, setAllocations] = useState<AllocationItem[]>([]);
   const [isSmartMode, setIsSmartMode] = useState(false);
-  
-  type SmartBracket = {
-    id: string;
-    name: string;
-    threshold: number;
-    allocations: Allocation[];
-  };
   const [smartBrackets, setSmartBrackets] = useState<SmartBracket[]>([]);
   const [activeBracket, setActiveBracket] = useState<SmartBracket | null>(null);
   
@@ -58,72 +51,39 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    const savedCycle = localStorage.getItem("salary_cycle_v1");
-    const currentCycle = savedCycle === "monthly" ? "monthly" : "bi-monthly";
-    setSalaryCycle(currentCycle);
-    if (currentCycle === "monthly") {
-      setCutoff("Monthly");
-    }
-
-    const savedSourcesLocal = localStorage.getItem("saved_income_sources_v1");
-    if (savedSourcesLocal) {
-      setSavedSources(JSON.parse(savedSourcesLocal));
-    }
-
-    const savedCompaniesLocal = localStorage.getItem("saved_companies_v1");
-    if (savedCompaniesLocal) {
-      setSavedCompanies(JSON.parse(savedCompaniesLocal));
-    }
-
-    const activeProfileRaw = localStorage.getItem("active_career_profile_v1");
-    if (!activeProfileRaw) {
-      // Force user to select a profile first
-      router.push("/career");
-      return;
-    }
-    const activeProfile = JSON.parse(activeProfileRaw);
-    setCompanyName(activeProfile.company);
-    setIncomeSource(activeProfile.role);
-
-    const savedProfilesRaw = localStorage.getItem("saved_career_profiles_v1");
-    if (savedProfilesRaw) {
-      try {
-        const parsed = JSON.parse(savedProfilesRaw);
-        setHasMultipleWorkspaces(Array.isArray(parsed) && parsed.length > 1);
-      } catch (e) {
-        console.error("Error reading saved_career_profiles_v1:", e);
-      }
-    }
-
-    const savedAllocations = localStorage.getItem("custom_allocations_v1");
-    if (savedAllocations) {
-      setAllocations(JSON.parse(savedAllocations));
-    } else {
-      const savedDaily = localStorage.getItem("budget_daily_pct_v2");
-      const savedFamily = localStorage.getItem("budget_family_pct_v2");
-      setAllocations([
-        { id: "daily", name: "Daily Expenses", icon: "list_alt", pct: savedDaily ? parseInt(savedDaily, 10) : 40, color: "blue" },
-        { id: "family", name: "Family Support", icon: "group", pct: savedFamily ? parseInt(savedFamily, 10) : 35, color: "orange" }
-      ]);
-    }
-    
-    const savedSmartMode = localStorage.getItem("is_smart_mode_v1");
-    if (savedSmartMode === "true") {
-      setIsSmartMode(true);
-      const savedBrackets = localStorage.getItem("smart_allocation_config_v1");
-      if (savedBrackets) {
-        setSmartBrackets(JSON.parse(savedBrackets));
-      }
-    }
-
     async function fetchLoggedCutoffs() {
+      // Hydrate from local cache immediately (async tick avoids react-hooks/set-state-in-effect)
+      await Promise.resolve();
+      const localPrefs = readLocalPreferences();
+      let activeCycle = localPrefs.salaryCycle;
+      setSalaryCycle(activeCycle);
+      if (activeCycle === "monthly") {
+        setCutoff("Monthly");
+      }
+      setAllocations(localPrefs.allocations);
+      setIsSmartMode(localPrefs.isSmartMode);
+      if (localPrefs.isSmartMode) {
+        setSmartBrackets(localPrefs.smartBrackets);
+      }
+
+      const localProfiles = readLocalProfiles();
+      if (localProfiles.activeProfile) {
+        setCompanyName(localProfiles.activeProfile.company);
+        setIncomeSource(localProfiles.activeProfile.role);
+      }
+      if (localProfiles.profiles.length > 0) {
+        setHasMultipleWorkspaces(localProfiles.profiles.length > 1);
+        setSavedCompanies(Array.from(new Set(localProfiles.profiles.map((p) => p.company))));
+        setSavedSources(Array.from(new Set(localProfiles.profiles.map((p) => p.role))));
+      }
+
       try {
-        // Read from cache first for immediate offline support
+        // Read cached cutoffs first for immediate offline support
         const cachedCutoffs = localStorage.getItem("cached_logged_cutoffs_v1");
         if (cachedCutoffs) {
           const cutoffs = JSON.parse(cachedCutoffs);
           setLoggedCutoffs(cutoffs);
-          if (currentCycle !== "monthly") {
+          if (activeCycle !== "monthly") {
             if (cutoffs.includes("15th") && !cutoffs.includes("30th")) {
               setCutoff("30th");
             } else if (cutoffs.includes("30th") && !cutoffs.includes("15th")) {
@@ -136,6 +96,29 @@ export default function DashboardPage() {
         if (userError || !user) {
           router.push("/login");
           return;
+        }
+
+        // Sync workspaces and preferences from Supabase so new devices match immediately
+        const synced = await syncUserWorkspaceAndPrefs(supabase, user.id);
+        if (!synced.activeProfile) {
+          router.push("/career");
+          return;
+        }
+
+        setCompanyName(synced.activeProfile.company);
+        setIncomeSource(synced.activeProfile.role);
+        setHasMultipleWorkspaces(synced.profiles.length > 1);
+        setSavedCompanies(Array.from(new Set(synced.profiles.map((p) => p.company))));
+        setSavedSources(Array.from(new Set(synced.profiles.map((p) => p.role))));
+
+        activeCycle = synced.preferences.salaryCycle;
+        setSalaryCycle(activeCycle);
+        setAllocations(synced.preferences.allocations);
+        setIsSmartMode(synced.preferences.isSmartMode);
+        setSmartBrackets(synced.preferences.smartBrackets);
+
+        if (activeCycle === "monthly") {
+          setCutoff("Monthly");
         }
         
         // Use Asia/Manila timezone to reliably get the start of the current month
@@ -156,12 +139,14 @@ export default function DashboardPage() {
           setLoggedCutoffs(cutoffs);
           localStorage.setItem("cached_logged_cutoffs_v1", JSON.stringify(cutoffs));
           
-          if (currentCycle === "monthly") {
-            // Cutoff stays "Monthly"
+          if (activeCycle === "monthly") {
+            setCutoff("Monthly");
           } else {
             if (cutoffs.includes("15th") && !cutoffs.includes("30th")) {
               setCutoff("30th");
             } else if (cutoffs.includes("30th") && !cutoffs.includes("15th")) {
+              setCutoff("15th");
+            } else {
               setCutoff("15th");
             }
           }
